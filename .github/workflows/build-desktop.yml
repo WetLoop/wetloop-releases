@@ -1,0 +1,123 @@
+name: build desktop
+
+# Builds the WetLoop desktop app for Windows and macOS on this public repo's free runners. It mirrors
+# .github/workflows/desktop.yml in the private WetLoop/wetloop, where Actions is blocked by billing (Dec 2026)
+# and macOS minutes are expensive. Two differences: the source comes from a draft release here, and the update
+# files are signed afterwards, by hand, with the real updater key, which stays off GitHub.
+#
+# To release version X.Y.Z:
+# 1. `git archive --format=tar.gz -o source.tar.gz <commit>` in WetLoop/wetloop, and attach source.tar.gz to a new
+#    *draft* release here tagged build-src-X.Y.Z. Drafts are visible only to people with write access. Never attach
+#    the source to a release that gets published.
+# 2. Run this workflow with source build-src-X.Y.Z and version X.Y.Z.
+# 3. Download the run's artifacts into an empty folder and sign the two update files (the Windows installer and
+#    WetLoop.app.tar.gz) with `tauri signer sign -f ~/.tauri/wetloop-updater.key -p "" --app-version X.Y.Z`.
+# 4. Lay the release out with WetLoop/wetloop's desktop/release_update.py, publish it here as desktop-vX.Y.Z, and
+#    delete the build-src-X.Y.Z draft.
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Draft release holding source.tar.gz (e.g. build-src-0.1.4)
+        required: true
+      version:
+        description: App version (e.g. 0.1.4)
+        required: true
+
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: write  # only the first step gets the token: reading a draft release needs write access
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundles: nsis
+            installer: desktop/src-tauri/target/release/bundle/nsis/*_x64-setup.exe
+          - os: macos-latest  # Apple Silicon
+            bundles: app,dmg  # the updater installs the .app.tar.gz; people download the .dmg
+            installer: |
+              desktop/src-tauri/target/release/bundle/dmg/*.dmg
+              desktop/src-tauri/target/release/bundle/macos/*.app.tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Get the source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source }}
+        run: |
+          gh release download "$SOURCE" --repo "$GITHUB_REPOSITORY" --pattern source.tar.gz
+          tar -xzf source.tar.gz && rm source.tar.gz
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Install pinned desktop bundler
+        working-directory: desktop/src-tauri
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Freeze backend
+        shell: bash
+        run: |
+          python -m pip install -c tools/release/bundle/dependencies.lock -r desktop/backend/requirements-build.txt ".[sign,nwb]"
+          python desktop/backend/build.py
+          # IQ-01 (Settings → Validation) checks the installed files against this manifest.
+          desktop/backend/dist/wetloop-backend/wetloop-backend validate manifest
+      # The frozen binary must also act as the interpreter for experiment workers; run one end to end.
+      - name: Smoke-test frozen backend
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          desktop/backend/dist/wetloop-backend/wetloop-backend workspace --port 0 --data-dir "$RUNNER_TEMP/ws" > "$RUNNER_TEMP/out.log" &
+          trap "kill $! 2>/dev/null" EXIT
+          until grep -q "WetLoop workspace" "$RUNNER_TEMP/out.log"; do sleep 1; done
+          H=$(head -1 "$RUNNER_TEMP/out.log" | sed 's/.*: //')
+          curl -fsS "$H/api/setup" > /dev/null && curl -fsS "$H/api/maintenance" > /dev/null
+          curl -fsS -X POST -H "Origin: $H" -H 'Content-Type: application/json' -d "$(curl -fsS $H/api/example)" "$H/api/jobs"
+          until curl -fsS "$H/api/jobs" | grep -qE '"status": "(COMPLETED|FAILED|STOPPED)"'; do sleep 3; done
+          curl -fsS "$H/api/jobs" | grep -q '"status": "COMPLETED"' || { cat "$RUNNER_TEMP"/ws/*/worker.log; exit 1; }
+          python desktop/backend/smoke_evidence.py "$H"
+      - name: Build app
+        working-directory: desktop/src-tauri
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          UPDATE_URL: https://wetloop.dev/desktop
+        run: |
+          # The update files get a throwaway signature here; they are signed again by hand with the real key.
+          npm exec --offline -- tauri signer generate --ci -p "" -w "$RUNNER_TEMP/throwaway.key"
+          export TAURI_SIGNING_PRIVATE_KEY="$(cat "$RUNNER_TEMP/throwaway.key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+          conf='{"version":"%s","bundle":{"createUpdaterArtifacts":true},"plugins":{"updater":{"endpoints":["%s/latest.json"]}}}'
+          printf "$conf" "$VERSION" "$UPDATE_URL" > release.conf.json
+          npm exec --offline -- tauri build --config tauri.bundle.conf.json --config release.conf.json --bundles ${{ matrix.bundles }}
+      - name: Smoke-test the installed Windows backend
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $installers = @(Get-ChildItem desktop/src-tauri/target/release/bundle/nsis -Filter '*_x64-setup.exe' -File)
+          if ($installers.Count -ne 1) { throw "Expected one Windows x64 installer, found $($installers.Count)" }
+          $install = Join-Path $env:RUNNER_TEMP 'WetLoop installed'
+          # NSIS reads the unquoted /D path as the last argument, including spaces.
+          $setup = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "WetLoop installer exited with code $($setup.ExitCode)" }
+          python desktop/backend/smoke_account.py (Join-Path $install 'backend/wetloop-backend.exe')
+      - name: Smoke-test the packaged Mac backend
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: |
+          python desktop/backend/smoke_account.py desktop/src-tauri/target/release/bundle/macos/WetLoop.app/Contents/Resources/backend/wetloop-backend
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wetloop-${{ runner.os }}
+          path: ${{ matrix.installer }}
+          retention-days: 3
